@@ -483,6 +483,53 @@ function useHighlighterReveal(homeRef, ready, reduced) {
   }, [homeRef, ready, reduced]);
 }
 
+function useSectionIconWake(homeRef, ready, reduced) {
+  (0, l.useEffect)(() => {
+    let root = homeRef.current;
+    if (!root || !ready || reduced) return;
+    let headings = Array.from(root.querySelectorAll(`.section-heading`));
+    if (!headings.length) return;
+
+    let timers = new Map();
+    let wakeIO = new IntersectionObserver(entries => {
+      entries.forEach(entry => {
+        let el = entry.target;
+        if (!entry.isIntersecting) return;
+        if (el.dataset.iconAwake === `true` || timers.has(el)) return;
+        let t = window.setTimeout(() => {
+          timers.delete(el);
+          el.dataset.iconAwake = `true`;
+        }, 150);
+        timers.set(el, t);
+      });
+    }, { threshold: 0.4, rootMargin: `-4% 0px -10% 0px` });
+
+    let resetIO = new IntersectionObserver(entries => {
+      entries.forEach(entry => {
+        if (entry.isIntersecting) return;
+        let el = entry.target;
+        let t = timers.get(el);
+        if (t) {
+          clearTimeout(t);
+          timers.delete(el);
+        }
+        delete el.dataset.iconAwake;
+      });
+    }, { threshold: 0 });
+
+    headings.forEach(h => {
+      wakeIO.observe(h);
+      resetIO.observe(h);
+    });
+
+    return () => {
+      wakeIO.disconnect();
+      resetIO.disconnect();
+      timers.forEach(t => clearTimeout(t));
+    };
+  }, [homeRef, ready, reduced]);
+}
+
 var Hi = (0,l.forwardRef)(function({ready:e,reduced:t},n) {
   let innerRef = (0, l.useRef)(null);
   let [emailCopied, setEmailCopied] = (0, l.useState)(false);
@@ -496,6 +543,7 @@ var Hi = (0,l.forwardRef)(function({ready:e,reduced:t},n) {
 
   useStickerPhysics(innerRef, t);
   useHighlighterReveal(innerRef, e, t);
+  useSectionIconWake(innerRef, e, t);
 
   (0, l.useEffect)(() => {
     let syncScrolled = () => {
@@ -2862,6 +2910,46 @@ body{
   vertical-align:middle
 }
 
+/* 8. Section tagline icon entrance micro-wake & name pinyin first-tone hover easter egg */
+@keyframes taglineBulbWake{
+  0%{transform:translateY(-.16em) scale(1) rotate(0deg);filter:drop-shadow(0 0 0 rgba(255,204,48,0))}
+  36%{transform:translateY(calc(-.16em - 3.5px)) scale(1.13) rotate(6deg);filter:drop-shadow(0 2px 7px rgba(255,204,48,.62))}
+  68%{transform:translateY(calc(-.16em + .6px)) scale(.97) rotate(-3deg);filter:drop-shadow(0 1px 3px rgba(255,204,48,.22))}
+  100%{transform:translateY(-.16em) scale(1) rotate(0deg);filter:drop-shadow(0 0 0 rgba(255,204,48,0))}
+}
+@keyframes taglineLogoWake{
+  0%{transform:translateY(0) rotate(0deg) scale(1)}
+  30%{transform:translateY(-2.5px) rotate(-6deg) scale(1.08)}
+  62%{transform:translateY(.5px) rotate(4deg) scale(.985)}
+  82%{transform:translateY(0) rotate(-1.5deg) scale(1.01)}
+  100%{transform:translateY(0) rotate(0deg) scale(1)}
+}
+.section-heading .tagline-icon{
+  transform-origin:50% 62%;
+  will-change:transform,filter
+}
+.home.is-ready .section-heading[data-icon-awake=true] .tagline-icon.bulb-icon{
+  animation:taglineBulbWake .72s cubic-bezier(.22,1,.36,1) both
+}
+.home.is-ready .section-heading[data-icon-awake=true] .tagline-icon:not(.bulb-icon){
+  animation:taglineLogoWake .68s cubic-bezier(.22,1,.36,1) both
+}
+@keyframes pinyinToneHop{
+  0%{transform:translateY(0) scaleX(1)}
+  38%{transform:translateY(-2.4px) scaleX(1.26)}
+  70%{transform:translateY(-.6px) scaleX(.96)}
+  100%{transform:translateY(-1.4px) scaleX(1.12)}
+}
+.profile-name .pinyin-first-tone:before{
+  transform-origin:50% 50%;
+  transition:transform .28s cubic-bezier(.22,1.35,.36,1),background-color .24s ease
+}
+@media (hover:hover) and (pointer:fine){
+  .profile-name:hover .pinyin-first-tone:before{
+    animation:pinyinToneHop .52s cubic-bezier(.22,1.35,.36,1) forwards
+  }
+}
+
 /* Reduced motion safeguards */
 @media (prefers-reduced-motion:reduce){
   .project-row .blue-highlight,
@@ -2869,6 +2957,8 @@ body{
   .project-row .hok-metric-blank{background-size:100% 100%!important}
   .flourish-highlight,.flourish-ink{stroke-dashoffset:0!important}
   .ending-sparkle{opacity:1!important;transform:scale(1) rotate(8deg)!important}
+  .section-heading .tagline-icon,
+  .profile-name .pinyin-first-tone:before{animation:none!important}
 }
 :root[data-reduced-motion=true] .project-row .blue-highlight,
 :root[data-reduced-motion=true] .project-row .achievement mark,
@@ -2876,5 +2966,7 @@ body{
 :root[data-reduced-motion=true] .flourish-highlight,
 :root[data-reduced-motion=true] .flourish-ink{stroke-dashoffset:0!important}
 :root[data-reduced-motion=true] .ending-sparkle{opacity:1!important;transform:scale(1) rotate(8deg)!important}
+:root[data-reduced-motion=true] .section-heading .tagline-icon,
+:root[data-reduced-motion=true] .profile-name .pinyin-first-tone:before{animation:none!important}
 </style>
 </head><body><div id="root"></div></body></html>
