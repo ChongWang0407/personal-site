@@ -2888,9 +2888,11 @@ body{
 }
 .ending-signoff{
   display:flex;
-  flex-direction:column;
+  flex-direction:row;
+  flex-wrap:wrap;
+  justify-content:center;
   align-items:center;
-  gap:18px
+  gap:14px 36px
 }
 .ending-thanks{
   position:relative;
@@ -2955,6 +2957,9 @@ body{
 .ending-top-btn{
   display:inline-flex;
   align-items:center;
+  flex-shrink:0;
+  white-space:nowrap;
+  margin-top:-4px;
   gap:6px;
   padding:5px 14px;
   border-radius:999px;
@@ -2990,7 +2995,8 @@ body{
 }
 @media (max-width:767px){
   .site-ending{margin-top:52px;padding-bottom:6px}
-  .ending-signoff{gap:14px}
+  .ending-signoff{gap:12px 26px}
+  .ending-top-btn{margin-top:0}
   .ending-sparkle{width:18px;height:18px;right:-10px;top:-4px}
 }
 
