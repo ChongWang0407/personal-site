@@ -207,16 +207,204 @@ function useStickerPhysics(homeRef, reduced) {
   (0, l.useEffect)(() => {
     let page = homeRef.current;
     if (!page) return;
+    let fineDesktop = typeof window !== `undefined` && window.matchMedia && window.matchMedia(`(min-width: 768px) and (hover: hover) and (pointer: fine)`).matches;
     let cards = [...page.querySelectorAll(`.project-link, .company-visit-preview`)];
+    const SVG_NS = `http://www.w3.org/2000/svg`;
+    const ARROW_D = `M6 18L18 6M8 6H18V16`;
+    const WHITE_RGB = [255, 255, 252];
+
+    let parseHex = hex => {
+      let s = String(hex || ``).trim();
+      let m3 = /^#([0-9a-f]{3})$/i.exec(s);
+      if (m3) return m3[1].split(``).map(c => parseInt(c + c, 16));
+      let m6 = /^#([0-9a-f]{6})$/i.exec(s);
+      if (m6) return [parseInt(m6[1].slice(0, 2), 16), parseInt(m6[1].slice(2, 4), 16), parseInt(m6[1].slice(4, 6), 16)];
+      return [255, 242, 166];
+    };
+    let smoothstep = t => {
+      let u = Ui(t, 0, 1);
+      return u * u * (3 - 2 * u);
+    };
+    // Exact SwiftUI-style damped harmonic spring parameters from (response, dampingFraction)
+    let makeSpring = (response, zeta) => {
+      let omega = (Math.PI * 2) / response;
+      return { k: omega * omega, c: 2 * zeta * omega };
+    };
+    const SP_HEAD_IN = makeSpring(0.34, 0.72);
+    const SP_TAIL_IN = makeSpring(0.49, 0.78);
+    const SP_MORPH_IN = makeSpring(0.40, 0.62);
+    const SP_HEAD_OUT = makeSpring(0.31, 0.74);
+    const SP_TAIL_OUT = makeSpring(0.45, 0.80);
+    const SP_MORPH_OUT = makeSpring(0.38, 0.66);
+    const SP_FOLLOW = makeSpring(0.20, 0.84);
+
+    // Precompute unit angles for 36-segment C1 quadratic spline (zero allocations per frame!)
+    const N = 36;
+    const COS_A = new Float32Array(N);
+    const SIN_A = new Float32Array(N);
+    const PTS_X = new Float32Array(N);
+    const PTS_Y = new Float32Array(N);
+    for (let i = 0; i < N; i++) {
+      let th = (i / N) * Math.PI * 2;
+      COS_A[i] = Math.cos(th);
+      SIN_A[i] = Math.sin(th);
+    }
+
+    // Build GPU-friendly Dynamic Island viscous droplet path in local coords centered on head (hx, hy)
+    let buildLiquidPath = (pw, ph, m, dx, dy) => {
+      let rx = Math.max(12, pw * 0.5);
+      let ry = Math.max(10, ph * 0.5);
+      let flat = Math.max(0, rx - ry);
+      let mC = Ui(m, 0, 1);
+      let s = smoothstep(mC);
+      // Natural spring overshoot inflation/squash around m=1 and m=0
+      let over = m > 1 ? (m - 1) : (m < 0 ? m : 0);
+      let R = 44.8 * (1 + over * 0.65);
+
+      let sep = Math.hypot(dx, dy);
+      let visSep = sep > 0.01 ? 108 * Math.tanh(sep / 128) : 0;
+      let stretch = Ui(visSep / 92, 0, 1);
+      let dropW = smoothstep(stretch * 1.38);
+
+      let ca = 1, sa = 0;
+      if (sep > 0.01) {
+        ca = dx / sep;
+        sa = dy / sep;
+      }
+      // Subtle area-preserving squash perpendicular to velocity during spring overshoot
+      let headR = (ry + (R - ry) * s) / Math.sqrt(1 + stretch * 0.34);
+      let perpSquash = 1 + (over > 0 ? over * 0.28 : 0);
+      let paraSquash = 1 / perpSquash;
+
+      for (let i = 0; i < N; i++) {
+        let ct = COS_A[i], st = SIN_A[i];
+        // 1. Horizontal rounded pill (stadium)
+        let px = ct * rx, py = st * ry;
+        if (flat > 0.5) {
+          let tx = Math.abs(ct) > 1e-5 ? (rx / Math.abs(ct)) : 1e6;
+          let ty = Math.abs(st) > 1e-5 ? (ry / Math.abs(st)) : 1e6;
+          let tBox = Math.min(tx, ty);
+          let bx = ct * tBox, by = st * tBox;
+          if (Math.abs(bx) <= flat) {
+            px = bx; py = by;
+          } else {
+            let scx = bx > 0 ? flat : -flat;
+            let b = -2 * scx * ct;
+            let c = scx * scx - ry * ry;
+            let disc = Math.max(0, b * b - 4 * c);
+            let tCirc = (-b + Math.sqrt(disc)) * 0.5;
+            px = ct * tCirc; py = st * tCirc;
+          }
+        }
+        // Apply tiny overshoot bounce on pill when landing at m < 0
+        if (m < 0) {
+          px *= (1 + over * 0.45);
+          py *= (1 - over * 0.35);
+        }
+        // 2. Bounced circle
+        let cxp = ct * R * paraSquash;
+        let cyp = st * R * perpSquash;
+        // 3. Base lerp (pill -> circle)
+        let bx = px + (cxp - px) * s;
+        let by = py + (cyp - py) * s;
+        // 4. Dual-spring viscous teardrop with concave Dynamic Island neck (phase-aligned!)
+        if (dropW > 0.002) {
+          let cu = ct * ca + st * sa;
+          let su = st * ca - ct * sa;
+          let lx, ly;
+          if (cu >= 0) {
+            lx = cu * headR * (1 + stretch * 0.14);
+            ly = su * headR;
+          } else {
+            let back = -cu;
+            lx = -(back * headR * 0.88 + Math.pow(back, 1.12) * visSep * 0.96);
+            // Smooth concave surface-tension pinch midway down the trailing neck
+            let waist = 1 - 0.38 * stretch * Math.sin(Math.PI * Math.pow(back, 0.82));
+            let tip = Math.pow(1 - back * 0.66, 1.22);
+            ly = su * headR * waist * tip;
+          }
+          let dpx = lx * ca - ly * sa;
+          let dpy = lx * sa + ly * ca;
+          bx += (dpx - bx) * dropW;
+          by += (dpy - by) * dropW;
+        }
+        PTS_X[i] = bx;
+        PTS_Y[i] = by;
+      }
+
+      let mx0 = (PTS_X[N - 1] + PTS_X[0]) * 0.5;
+      let my0 = (PTS_Y[N - 1] + PTS_Y[0]) * 0.5;
+      let d = `M${mx0.toFixed(1)},${my0.toFixed(1)}`;
+      for (let i = 0; i < N; i++) {
+        let ni = (i + 1) % N;
+        let mx = (PTS_X[i] + PTS_X[ni]) * 0.5;
+        let my = (PTS_Y[i] + PTS_Y[ni]) * 0.5;
+        d += `Q${PTS_X[i].toFixed(1)},${PTS_Y[i].toFixed(1)} ${mx.toFixed(1)},${my.toFixed(1)}`;
+      }
+      return d + `Z`;
+    };
+
     let cleanups = cards.map(card => {
       let posEl = card.querySelector(`.visit-position`);
       if (!posEl) return null;
       let wrap = card.closest(`.project-destination`) || card;
+      let row = card.closest(`.project-row`);
+      let touchEl = wrap !== card ? wrap.querySelector(`:scope > .touch-visit`) : null;
+      let canMorph = Boolean(fineDesktop && !reduced && touchEl && card.classList.contains(`project-link`));
+
+      let morphLayer = null, morphGroup = null, morphShadow = null, morphPath = null, morphLabels = null, lblPill = null, lblBall = null;
+      if (canMorph) {
+        wrap.dataset.morphReady = `true`;
+        morphLayer = document.createElement(`span`);
+        morphLayer.className = `sticker-morph-layer`;
+        morphLayer.setAttribute(`aria-hidden`, `true`);
+        let svg = document.createElementNS(SVG_NS, `svg`);
+        svg.setAttribute(`class`, `sticker-morph-svg`);
+        svg.setAttribute(`overflow`, `visible`);
+        morphGroup = document.createElementNS(SVG_NS, `g`);
+        // Pure GPU vector offset shadow (replaces slow per-frame CPU filter:drop-shadow!)
+        morphShadow = document.createElementNS(SVG_NS, `path`);
+        morphShadow.setAttribute(`class`, `sticker-morph-shadow`);
+        morphShadow.setAttribute(`fill`, `#181818`);
+        morphPath = document.createElementNS(SVG_NS, `path`);
+        morphPath.setAttribute(`class`, `sticker-morph-path`);
+        morphGroup.appendChild(morphShadow);
+        morphGroup.appendChild(morphPath);
+        svg.appendChild(morphGroup);
+        morphLayer.appendChild(svg);
+
+        morphLabels = document.createElement(`span`);
+        morphLabels.className = `sticker-morph-labels`;
+        lblPill = document.createElement(`span`);
+        lblPill.className = `sml-pill`;
+        lblPill.innerHTML = `点击体验<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="${ARROW_D}"/></svg>`;
+        lblBall = document.createElement(`span`);
+        lblBall.className = `sml-ball`;
+        lblBall.innerHTML = `<span>点击体验</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="${ARROW_D}"/></svg>`;
+        morphLabels.appendChild(lblPill);
+        morphLabels.appendChild(lblBall);
+        morphLayer.appendChild(morphLabels);
+        wrap.appendChild(morphLayer);
+      }
+
+      let getThemeRgb = () => parseHex(getComputedStyle(row || card).getPropertyValue(`--proj-sticker-bg`));
+      let isDocked = () => Boolean(row && row.dataset.companionDocked === `true`);
+      let getAnchor = () => {
+        if (!touchEl) return { x: 0, y: 0, w: 92, h: 28 };
+        let w = touchEl.offsetWidth || 92;
+        let h = touchEl.offsetHeight || 28;
+        return { x: touchEl.offsetLeft + w * 0.5, y: touchEl.offsetTop + h * 0.5, w, h };
+      };
+
       let st = {
-        x: 0, y: 0, tx: 0, ty: 0,
+        hx: 0, hy: 0, hvx: 0, hvy: 0,
+        txPos: 0, tyPos: 0, tvx: 0, tvy: 0,
+        gx: 0, gy: 0,
         nx: 0, ny: 0, rx: 0, ry: 0, lift: 0,
         tilt: 0, scale: 1, targetScale: 1, scaleVel: 0,
-        active: false, pressing: false, raf: 0, lastT: 0,
+        morph: 0, morphVel: 0,
+        pw: 92, ph: 28, curRgb: [255, 255, 252],
+        active: false, morphing: false, pressing: false, raf: 0, lastT: 0,
         releaseTimer: 0, unstampTimer: 0
       };
       let clampPoint = ev => {
@@ -228,39 +416,128 @@ function useStickerPhysics(homeRef, reduced) {
           y: Math.max(46, Math.min(h - 46, rawY)),
           nx: Ui(rawX / w - 0.5, -0.5, 0.5),
           ny: Ui(rawY / h - 0.5, -0.5, 0.5),
-          gx: Ui((rawX / w) * 100, 0, 100),
-          gy: Ui((rawY / h) * 100, 0, 100)
+          glx: Ui((rawX / w) * 100, 0, 100),
+          gly: Ui((rawY / h) * 100, 0, 100)
         };
       };
       let apply = () => {
-        posEl.style.transform = `translate3d(${st.x.toFixed(2)}px, ${st.y.toFixed(2)}px, 0) rotate(${st.tilt.toFixed(2)}deg) scale(${st.scale.toFixed(3)})`;
+        posEl.style.transform = `translate3d(${st.hx.toFixed(2)}px, ${st.hy.toFixed(2)}px, 0) rotate(${st.tilt.toFixed(2)}deg) scale(${st.scale.toFixed(3)})`;
         if (!reduced && (st.active || Math.abs(st.rx) > 0.02 || Math.abs(st.ry) > 0.02 || Math.abs(st.lift) > 0.03)) {
           wrap.style.transform = `perspective(1150px) translate3d(0, ${st.lift.toFixed(2)}px, 0) rotateX(${st.rx.toFixed(2)}deg) rotateY(${st.ry.toFixed(2)}deg)`;
         } else if (wrap.style.transform) {
           wrap.style.transform = ``;
         }
+        if (canMorph && morphLayer) {
+          if (st.morphing) {
+            if (wrap.dataset.morphing !== `true`) wrap.dataset.morphing = `true`;
+            let mC = Ui(st.morph, 0, 1);
+            let d = buildLiquidPath(st.pw, st.ph, st.morph, st.hx - st.txPos, st.hy - st.tyPos);
+            morphPath.setAttribute(`d`, d);
+            morphShadow.setAttribute(`d`, d);
+            let sdx = (2 + 1 * mC).toFixed(2);
+            let sdy = (2.5 + 1.5 * mC).toFixed(2);
+            morphShadow.setAttribute(`transform`, `translate(${sdx} ${sdy})`);
+            morphGroup.setAttribute(`transform`, `translate(${st.hx.toFixed(2)} ${st.hy.toFixed(2)})`);
+            morphPath.setAttribute(`stroke-width`, (1.5 + 0.6 * mC).toFixed(2));
+            morphPath.setAttribute(`fill`, `rgb(${Math.round(st.curRgb[0])},${Math.round(st.curRgb[1])},${Math.round(st.curRgb[2])})`);
+
+            morphLabels.style.transform = `translate3d(${st.hx.toFixed(2)}px, ${st.hy.toFixed(2)}px, 0)`;
+            // Iconic Apple Dynamic Island blur + scale + opacity cross-fade
+            let opPill = Ui(1 - mC / 0.36, 0, 1);
+            let opBall = Ui((mC - 0.58) / 0.42, 0, 1);
+            let blurPill = ((1 - opPill) * 5).toFixed(1);
+            let blurBall = ((1 - opBall) * 6).toFixed(1);
+            lblPill.style.opacity = opPill.toFixed(3);
+            lblPill.style.transform = `translate(-50%,-50%) scale(${(0.86 + 0.14 * opPill).toFixed(3)})`;
+            lblPill.style.filter = opPill > 0.99 ? `none` : `blur(${blurPill}px)`;
+            lblBall.style.opacity = opBall.toFixed(3);
+            lblBall.style.transform = `translate(-50%,-50%) rotate(-4deg) scale(${(0.78 + 0.22 * opBall + Math.max(0, st.morph - 1) * 0.4).toFixed(3)})`;
+            lblBall.style.filter = opBall > 0.99 ? `none` : `blur(${blurBall}px)`;
+          } else if (wrap.dataset.morphing === `true`) {
+            delete wrap.dataset.morphing;
+          }
+        }
       };
       let tick = now => {
         st.raf = 0;
-        let dt = Math.min(40, Math.max(1, now - (st.lastT || now)));
+        let dtMs = Math.min(34, Math.max(1, now - (st.lastT || now)));
         st.lastT = now;
         if (reduced) {
-          st.x = st.tx; st.y = st.ty; st.tilt = 0; st.scale = 1; st.scaleVel = 0;
+          st.hx = st.txPos = st.gx; st.hy = st.tyPos = st.gy;
+          st.tilt = 0; st.scale = 1; st.scaleVel = 0;
           st.rx = 0; st.ry = 0; st.lift = 0;
+          st.morphing = false;
           apply();
           return;
         }
-        let aPos = 1 - Math.exp(-dt / 42);
-        let nx = st.x + (st.tx - st.x) * aPos;
-        let ny = st.y + (st.ty - st.y) * aPos;
-        let vx = (nx - st.x) / dt;
-        st.x = nx; st.y = ny;
+        if (canMorph && !st.active && st.morphing) {
+          let anc = getAnchor();
+          st.gx = anc.x; st.gy = anc.y; st.pw = anc.w; st.ph = anc.h;
+        }
+        let targetM = st.active ? 1 : 0;
+        // Fixed 4ms physics sub-stepping for rock-solid 120Hz/240Hz spring stability
+        let rem = dtMs;
+        let spH = st.morphing ? (st.active ? SP_HEAD_IN : SP_HEAD_OUT) : SP_FOLLOW;
+        let spT = st.active ? SP_TAIL_IN : SP_TAIL_OUT;
+        let spM = st.active ? SP_MORPH_IN : SP_MORPH_OUT;
+        while (rem > 0) {
+          let hMs = Math.min(4, rem);
+          let h = hMs * 0.001;
+          // Head spring
+          let axH = (st.gx - st.hx) * spH.k - st.hvx * spH.c;
+          let ayH = (st.gy - st.hy) * spH.k - st.hvy * spH.c;
+          st.hvx += axH * h; st.hvy += ayH * h;
+          st.hx += st.hvx * h; st.hy += st.hvy * h;
+          // Tail spring (lags slightly behind head to generate organic viscous droplet)
+          if (canMorph && st.morphing) {
+            let axT = (st.gx - st.txPos) * spT.k - st.tvx * spT.c;
+            let ayT = (st.gy - st.tyPos) * spT.k - st.tvy * spT.c;
+            st.tvx += axT * h; st.tvy += ayT * h;
+            st.txPos += st.tvx * h; st.tyPos += st.tvy * h;
+            // Morph spring (with juicy Dynamic Island overshoot!)
+            let am = (targetM - st.morph) * spM.k - st.morphVel * spM.c;
+            st.morphVel += am * h;
+            st.morph += st.morphVel * h;
+          } else {
+            st.txPos = st.hx; st.tyPos = st.hy; st.tvx = st.hvx; st.tvy = st.hvy;
+            st.morph = targetM; st.morphVel = 0;
+          }
+          // Click stamp spring
+          let accS = (st.targetScale - st.scale) * 0.00125 - st.scaleVel * 0.048;
+          st.scaleVel += accS * hMs;
+          st.scale += st.scaleVel * hMs;
+          rem -= hMs;
+        }
 
-        let rawTilt = st.active ? Ui(vx * 9.5, -13, 13) : 0;
+        if (canMorph && st.morphing) {
+          let theme = getThemeRgb();
+          let rest = isDocked() ? theme : WHITE_RGB;
+          let cm = smoothstep(Ui(st.morph, 0, 1));
+          let tr = rest[0] + (theme[0] - rest[0]) * cm;
+          let tg = rest[1] + (theme[1] - rest[1]) * cm;
+          let tb = rest[2] + (theme[2] - rest[2]) * cm;
+          let aCol = 1 - Math.exp(-dtMs / 44);
+          st.curRgb[0] += (tr - st.curRgb[0]) * aCol;
+          st.curRgb[1] += (tg - st.curRgb[1]) * aCol;
+          st.curRgb[2] += (tb - st.curRgb[2]) * aCol;
+
+          let sep = Math.hypot(st.hx - st.txPos, st.hy - st.tyPos);
+          let distGoal = Math.hypot(st.gx - st.hx, st.gy - st.hy);
+          let settledMorph = Math.abs(targetM - st.morph) < 0.008 && Math.abs(st.morphVel) < 0.06;
+          if (settledMorph && sep < 1.2 && (st.active || distGoal < 1.0)) {
+            st.morph = targetM;
+            st.morphVel = 0;
+            st.txPos = st.hx; st.tyPos = st.hy;
+            st.tvx = st.hvx; st.tvy = st.hvy;
+            st.morphing = false;
+          }
+        }
+
+        let rawTilt = (st.active && !st.morphing) ? Ui(st.hvx * 0.0095, -13, 13) : 0;
         let stampBias = st.pressing ? -4.5 : 0;
-        st.tilt += (rawTilt + stampBias - st.tilt) * (1 - Math.exp(-dt / 56));
+        st.tilt += (rawTilt + stampBias - st.tilt) * (1 - Math.exp(-dtMs / 56));
 
-        let aCard = 1 - Math.exp(-dt / 64);
+        let aCard = 1 - Math.exp(-dtMs / 64);
         let tRx = st.active ? -st.ny * 3.6 : 0;
         let tRy = st.active ? st.nx * 4.2 : 0;
         let tLift = st.active ? (st.pressing ? -0.6 : -2.8) : 0;
@@ -268,25 +545,22 @@ function useStickerPhysics(homeRef, reduced) {
         st.ry += (tRy - st.ry) * aCard;
         st.lift += (tLift - st.lift) * aCard;
 
-        let rem = dt;
-        while (rem > 0) {
-          let h = Math.min(8, rem);
-          let acc = (st.targetScale - st.scale) * 0.00125 - st.scaleVel * 0.048;
-          st.scaleVel += acc * h;
-          st.scale += st.scaleVel * h;
-          rem -= h;
-        }
         apply();
 
-        let moving = Math.hypot(st.tx - st.x, st.ty - st.y) > 0.12
+        let moving = Math.hypot(st.gx - st.hx, st.gy - st.hy) > 0.15
+          || Math.hypot(st.hvx, st.hvy) > 1.5
           || Math.abs(st.tilt) > 0.08
           || Math.abs(tRx - st.rx) > 0.02
           || Math.abs(tRy - st.ry) > 0.02
           || Math.abs(tLift - st.lift) > 0.03
           || Math.abs(st.targetScale - st.scale) > 0.0015
-          || Math.abs(st.scaleVel) > 0.00008;
+          || Math.abs(st.scaleVel) > 0.00008
+          || st.morphing;
         if (st.active || st.pressing || moving) {
           st.raf = requestAnimationFrame(tick);
+        } else if (canMorph && !st.active) {
+          st.morph = 0; st.morphVel = 0; st.morphing = false;
+          delete wrap.dataset.morphing;
         }
       };
       let wake = () => {
@@ -310,11 +584,25 @@ function useStickerPhysics(homeRef, reduced) {
         ev.stopImmediatePropagation();
         G.killTweensOf(posEl);
         let pt = clampPoint(ev);
-        st.x = st.tx = pt.x;
-        st.y = st.ty = pt.y;
+        if (canMorph) {
+          let anc = getAnchor();
+          st.pw = anc.w; st.ph = anc.h;
+          if (!st.morphing && st.morph <= 0.01) {
+            st.hx = st.txPos = anc.x;
+            st.hy = st.tyPos = anc.y;
+            st.hvx = st.hvy = st.tvx = st.tvy = 0;
+            st.morph = 0; st.morphVel = 0;
+            let theme = getThemeRgb();
+            st.curRgb = isDocked() ? theme.slice() : WHITE_RGB.slice();
+          }
+          st.morphing = true;
+        } else {
+          st.hx = st.txPos = pt.x; st.hy = st.tyPos = pt.y;
+        }
+        st.gx = pt.x; st.gy = pt.y;
         st.nx = pt.nx; st.ny = pt.ny;
-        card.style.setProperty(`--glare-x`, `${pt.gx.toFixed(1)}%`);
-        card.style.setProperty(`--glare-y`, `${pt.gy.toFixed(1)}%`);
+        card.style.setProperty(`--glare-x`, `${pt.glx.toFixed(1)}%`);
+        card.style.setProperty(`--glare-y`, `${pt.gly.toFixed(1)}%`);
         st.tilt = 0;
         st.active = true;
         apply();
@@ -325,26 +613,48 @@ function useStickerPhysics(homeRef, reduced) {
         ev.stopImmediatePropagation();
         let pt = clampPoint(ev);
         if (!st.active) {
-          st.x = pt.x; st.y = pt.y;
+          if (canMorph) {
+            let anc = getAnchor();
+            st.pw = anc.w; st.ph = anc.h;
+            st.hx = st.txPos = anc.x; st.hy = st.tyPos = anc.y;
+            st.hvx = st.hvy = st.tvx = st.tvy = 0;
+            st.morph = 0; st.morphVel = 0;
+            let theme = getThemeRgb();
+            st.curRgb = isDocked() ? theme.slice() : WHITE_RGB.slice();
+            st.morphing = true;
+          } else {
+            st.hx = st.txPos = pt.x; st.hy = st.tyPos = pt.y;
+          }
           st.active = true;
         }
-        st.tx = pt.x;
-        st.ty = pt.y;
+        st.gx = pt.x; st.gy = pt.y;
         st.nx = pt.nx; st.ny = pt.ny;
-        card.style.setProperty(`--glare-x`, `${pt.gx.toFixed(1)}%`);
-        card.style.setProperty(`--glare-y`, `${pt.gy.toFixed(1)}%`);
+        card.style.setProperty(`--glare-x`, `${pt.glx.toFixed(1)}%`);
+        card.style.setProperty(`--glare-y`, `${pt.gly.toFixed(1)}%`);
         wake();
       };
       let onLeave = ev => {
         if (ev.pointerType === `touch`) return;
         st.active = false;
+        if (canMorph) {
+          let anc = getAnchor();
+          st.pw = anc.w; st.ph = anc.h;
+          st.gx = anc.x; st.gy = anc.y;
+          if (!st.morphing && st.morph >= 0.99) {
+            st.txPos = st.hx; st.tyPos = st.hy;
+            st.tvx = st.hvx * 0.5; st.tvy = st.hvy * 0.5;
+            st.morph = 1; st.morphVel = 0;
+            st.curRgb = getThemeRgb().slice();
+          }
+          st.morphing = true;
+        }
         releaseStamp();
         wake();
       };
       let onDown = ev => {
         if (ev.button !== 0 || ev.pointerType === `touch`) return;
         let pt = clampPoint(ev);
-        st.tx = pt.x; st.ty = pt.y;
+        st.gx = pt.x; st.gy = pt.y;
         st.pressing = true;
         st.targetScale = reduced ? 1 : 0.84;
         posEl.dataset.stamping = `true`;
@@ -374,12 +684,14 @@ function useStickerPhysics(homeRef, reduced) {
         card.removeEventListener(`pointerdown`, onDown, true);
         card.removeEventListener(`pointerup`, onUp, true);
         card.removeEventListener(`pointercancel`, onUp, true);
+        if (morphLayer) morphLayer.remove();
+        delete wrap.dataset.morphReady;
+        delete wrap.dataset.morphing;
       };
     });
     return () => cleanups.forEach(fn => fn && fn());
   }, [homeRef, reduced]);
 }
-
 function useHighlighterReveal(homeRef, ready, reduced) {
   (0, l.useEffect)(() => {
     let root = homeRef.current;
@@ -2600,6 +2912,98 @@ body{
 .visit-position[data-stamping=true] .visit-sticker>svg:not(.sticker-ring){
   animation:none;
   transform:translate(5px,-5px) scale(1.12)
+}
+.sticker-morph-layer{
+  position:absolute;
+  inset:0;
+  pointer-events:none;
+  z-index:4;
+  opacity:0;
+  overflow:visible
+}
+.sticker-morph-svg{
+  position:absolute;
+  inset:0;
+  width:100%;
+  height:100%;
+  overflow:visible
+}
+.sticker-morph-shadow{
+  pointer-events:none;
+  stroke:#181818;
+  stroke-width:1.4;
+  stroke-linejoin:round
+}
+.sticker-morph-path{
+  stroke:#181818;
+  stroke-linejoin:round;
+  stroke-linecap:round
+}
+.sticker-morph-labels{
+  position:absolute;
+  top:0;
+  left:0;
+  width:0;
+  height:0;
+  color:#181818;
+  -webkit-text-stroke:0;
+  will-change:transform
+}
+.sticker-morph-labels .sml-pill{
+  position:absolute;
+  top:0;
+  left:0;
+  display:inline-flex;
+  align-items:center;
+  gap:4px;
+  font-size:13px;
+  line-height:1.2;
+  letter-spacing:.02em;
+  white-space:nowrap;
+  opacity:0
+}
+.sticker-morph-labels .sml-pill svg{
+  width:14px;
+  height:14px;
+  stroke-width:2.2
+}
+.sticker-morph-labels .sml-ball{
+  position:absolute;
+  top:0;
+  left:0;
+  display:flex;
+  flex-direction:column;
+  align-items:center;
+  justify-content:center;
+  gap:2px;
+  white-space:nowrap;
+  opacity:0
+}
+.sticker-morph-labels .sml-ball>span{
+  font-size:16.5px;
+  line-height:1.15;
+  letter-spacing:.02em
+}
+.sticker-morph-labels .sml-ball>svg{
+  width:22px;
+  height:22px;
+  stroke-width:2.15
+}
+.project-destination[data-morphing=true]>.sticker-morph-layer{
+  opacity:1
+}
+.project-destination[data-morphing=true]>.touch-visit,
+.project-destination[data-morphing=true] .visit-sticker{
+  opacity:0!important;
+  transition:none!important
+}
+@media (min-width:768px) and (hover:hover) and (pointer:fine){
+  .project-destination[data-morph-ready=true]:not([data-morphing=true]) .project-link:hover .visit-sticker{
+    transition:none
+  }
+  .project-destination[data-morph-ready=true]:not([data-morphing=true])>.touch-visit{
+    transition:background-color .22s ease
+  }
 }
 
 /* 3. Hand-drawn pencil dividers, scroll companion poster clearance, bulb float & click-to-relax toggle */
